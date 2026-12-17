@@ -4,6 +4,7 @@ import json
 import re
 import datetime
 import struct
+import typing
 import urllib.parse
 
 from mister_skinnylegs.util.artifact_utils import ArtifactResult, ArtifactSpec, LogFunction, ReportPresentation, ArtifactStorage
@@ -33,8 +34,8 @@ ENCODED_CLIENT_FIELD = 2
 # (the same row shape appears in other tools' session/tab exports, e.g. Safari
 # history exports converted from JSON to CSV - the timestamp and trailing
 # fields belong to the export row, not the URL itself).
-SESSION_SEARCH_URL_PATTERN = re.compile(r"https?://[^\s\"',;]+/search[^\s\"',;]*")
-SESSION_MICROS_PATTERN = re.compile(r",\s*(\d{16})\b")
+# SESSION_SEARCH_URL_PATTERN = re.compile(r"https?://[^\s\"',;]+/search[^\s\"',;]*")
+# SESSION_MICROS_PATTERN = re.compile(r",\s*(\d{16})\b")
 
 # Google Translate URLs:
 #   translate.google.<tld>/?hl=..&sl=..&tl=..&text=..&op=translate - the web UI
@@ -124,7 +125,7 @@ def _get_ei_timestamp(query_params: dict):
     (a URL-safe base64 value whose first four bytes are a little-endian Unix
     timestamp in seconds).
     """
-    ei_b64 = query_params.get("ei", [None])[0]
+    ei_b64: typing.Optional[str] = query_params.get("ei", [None])[0]
     if not ei_b64:
         return None
     try:
@@ -139,7 +140,7 @@ def _get_sxsrf_timestamp(query_params: dict):
     Decodes the millisecond Unix timestamp embedded at the end of the Google
     "sxsrf" URL parameter (e.g. "APpeQns...AMQ:1787847278695").
     """
-    sxsrf = query_params.get("sxsrf", [None])[0]
+    sxsrf: typing.Optional[str] = query_params.get("sxsrf", [None])[0]
     if not sxsrf or ":" not in sxsrf:
         return None
     ms = sxsrf.rsplit(":", 1)[1]
@@ -156,7 +157,7 @@ def _get_encoded_param_fields(query_params: dict, param: str):
     Returns (client_strings, query_strings) decoded from a base64 protobuf
     URL parameter such as gs_lp/gs_lcp.
     """
-    value = query_params.get(param, [None])[0]
+    value: typing.Optional[str] = query_params.get(param, [None])[0]
     if not value:
         return None, None
     fields = decode_base64_protobuf_strings(value)
@@ -181,7 +182,6 @@ def _get_ai_search_details(raw_url: str):
     gs_lcp_clients, gs_lcp_queries = _get_encoded_param_fields(query, "gs_lcp")
 
     return {
-        "search term": query.get("q", [None])[0],
         "original search term (oq)": query.get("oq", [None])[0],
         "ai mode": udm == AI_MODE_UDM_CODE,
         "udm vertical code": udm,
@@ -189,9 +189,7 @@ def _get_ai_search_details(raw_url: str):
         "decoded search term (gs_lp)": gs_lp_queries[0] if gs_lp_queries else None,
         "decoded search term (gs_lcp)": gs_lcp_queries[0] if gs_lcp_queries else None,
         "gs client": (gs_lp_clients or gs_lcp_clients or [None])[0],
-        "ei session start timestamp": _get_ei_timestamp(query),
         "sxsrf timestamp": _get_sxsrf_timestamp(query),
-        "original url": raw_url,
     }
 
 
@@ -200,85 +198,16 @@ def _get_search_details(raw_url):
     query = urllib.parse.parse_qs(url.query)
     search_term = query.get("q", [None])[0]
 
-    if search_term is None:
-        return None
+    result = {
+        "search term": search_term,
+        "original search term (oq)": query.get("oq", [None])[0],
+        "ei session start timestamp": _get_ei_timestamp(query)
+    }
 
-    return {"search term": search_term,
-            "ei session start timestamp": _get_ei_timestamp(query)}
+    if query.get("udm", [None])[0] == AI_MODE_UDM_CODE:
+        result.update(_get_ai_search_details(raw_url))
 
-
-def _session_storage_timestamp(sess_rec, url_match_end: int, value: str):
-    """
-    Determines the timestamp for an embedded search URL found in a session
-    storage value. Prefers the Unix microsecond timestamp in the row field
-    following the URL; falls back to the millisecond timestamp encoded in the
-    record key (as used by the "hsb;" search box records).
-    """
-    micros_match = SESSION_MICROS_PATTERN.match(value[url_match_end:url_match_end + 32])
-    if micros_match is not None:
-        micros = int(micros_match.group(1))
-        if 1e15 <= micros <= 4.1e15:  # sanity: 2001-2100
-            return EPOCH + datetime.timedelta(microseconds=micros)
-
-    try:
-        return parse_unix_ms(int(sess_rec.key.split(";;", 1)[1]))
-    except (AttributeError, IndexError, TypeError, ValueError):
-        return None
-
-
-def google_ai_mode_search_urls(
-        profile: BrowserProfileProtocol, log_func: LogFunction, storage: ArtifactStorage) -> ArtifactResult:
-    """
-    Recovers Google AI Mode (udm=50) searches and URLs carrying encoded query
-    data from history, cache and session storage. In addition to the plain
-    search term, the recovered rows include the AI Mode follow-up query (mq),
-    the query text embedded in the base64 gs_lp/gs_lcp protobuf parameters, and
-    the timestamps embedded in sxsrf / session storage rows.
-    """
-    results = []
-
-    def add_result(search_details, source: str, location, domain, timestamp, url: str):
-        result = {
-            "source": source,
-            "location": location,
-            "domain": domain,
-            "timestamp": timestamp,
-        }
-        result.update(search_details)
-        results.append(result)
-
-    for history_rec in profile.iterate_history_records(url=SEARCH_URL_PATTERN):
-        search_details = _get_ai_search_details(history_rec.url)
-        if search_details is None:
-            continue
-        add_result(search_details, "History", history_rec.record_location,
-                   urllib.parse.urlparse(history_rec.url).hostname, history_rec.visit_time,
-                   history_rec.url)
-
-    for cache_rec in profile.iterate_cache(url=SEARCH_URL_PATTERN, omit_cached_data=True):
-        cache_url = cache_rec.key.url
-        search_details = _get_ai_search_details(cache_url)
-        if search_details is None:
-            continue
-        add_result(search_details, "Cache URLs", str(cache_rec.metadata_location),
-                   urllib.parse.urlparse(cache_url).hostname,
-                   cache_rec.metadata.request_time if cache_rec.metadata is not None else None,
-                   cache_url)
-
-    for sess_rec in profile.iter_session_storage(host=re.compile(r"^https://www\.google")):
-        if not isinstance(sess_rec.value, str):
-            continue
-        for url_match in SESSION_SEARCH_URL_PATTERN.finditer(sess_rec.value):
-            search_details = _get_ai_search_details(url_match.group(0))
-            if search_details is None:
-                continue
-            add_result(search_details, "Session Storage", sess_rec.record_location,
-                       urllib.parse.urlparse(sess_rec.host).hostname,
-                       _session_storage_timestamp(sess_rec, url_match.end(), sess_rec.value),
-                       url_match.group(0))
-
-    results.sort(key=lambda x: x["timestamp"] or datetime.datetime(1601, 1, 1))
-    return ArtifactResult(results)
+    return result
 
 
 def google_search_urls(
@@ -473,21 +402,21 @@ __artifacts__ = (
         "Google",
         "Google searches",
         "Recovers google searches from URLs in history, session storage, cache",
-        "0.5",
+        "0.6",
         google_search_urls,
         ReportPresentation.table
     ),
-    ArtifactSpec(
-        "Google",
-        "Google AI Mode searches",
-        "Recovers Google AI Mode (udm=50) searches and encoded query data (mq follow-up "
-        "queries, base64 gs_lp/gs_lcp protobuf query blobs, embedded sxsrf/microsecond "
-        "timestamps) from URLs in history, session storage, cache",
-        "0.1",
-        google_ai_mode_search_urls,
-        ReportPresentation.table,
-        timestamp_field_names=("timestamp", "ei session start timestamp", "sxsrf timestamp")
-    ),
+    # ArtifactSpec(
+    #     "Google",
+    #     "Google AI Mode searches",
+    #     "Recovers Google AI Mode (udm=50) searches and encoded query data (mq follow-up "
+    #     "queries, base64 gs_lp/gs_lcp protobuf query blobs, embedded sxsrf/microsecond "
+    #     "timestamps) from URLs in history, session storage, cache",
+    #     "0.1",
+    #     google_ai_mode_search_urls,
+    #     ReportPresentation.table,
+    #     timestamp_field_names=("timestamp", "ei session start timestamp", "sxsrf timestamp")
+    # ),
     ArtifactSpec(
         "Google",
         "Google Translate",
@@ -499,4 +428,3 @@ __artifacts__ = (
         timestamp_field_names=("timestamp",)
     ),
 )
-
