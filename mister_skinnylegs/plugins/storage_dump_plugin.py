@@ -62,21 +62,8 @@ def dump_downloads(profile: BrowserProfileProtocol, log_func: LogFunction, stora
                 "tab url": rec.tab_url,
             })
 
-    # results = [
-    #     {
-    #         "record location": rec.record_location,
-    #         "URL": rec.url,
-    #         "download location": rec.target_path,
-    #         "size": rec.file_size,
-    #         "hash": rec.hash,
-    #         "download URL chain": " - ".join(rec.url_chain),
-    #         "tab url": rec.tab_url,
-    #         "start time": rec.start_time,
-    #         "end time": rec.end_time
-    #     }
-    #
-    #     for rec in profile.iter_downloads()
-    # ]
+        results.append(data)
+
     return ArtifactResult(results)
 
 
